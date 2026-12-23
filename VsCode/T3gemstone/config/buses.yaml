@@ -1,0 +1,28 @@
+# T3 Gemstone Haberleşme ve Sensör Konfigürasyonu (Taslak)
+
+buses:
+  spi:
+    bus: 0
+    device: 0
+    max_speed_hz: 1000000
+    mode: 0
+
+  i2c:
+    bus: 1
+
+  rs485:
+    port: "/dev/ttyS0"
+    baudrate: 115200
+    parity: "N"
+    stopbits: 1
+    bytesize: 8
+    timeout_s: 0.1
+    # Yazılım kontrollü DE/RE pini kullanılıyorsa GPIO numarası eklenebilir
+    de_re_gpio: null
+
+sensors:
+  # Örnek sensör tanımı:
+  # shark_01:
+  #   protocol: "rs485"
+  #   slave_id: 1
+  #   poll_hz: 50

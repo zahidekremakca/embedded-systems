@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# C / C++ / CMake
+build/
+*.o
+*.a
+*.so
+*.out
+
+# Logs & temp
+*.log
+*.tmp

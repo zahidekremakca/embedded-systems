@@ -1,0 +1,12 @@
+{
+  "recommendations": [
+    "ms-python.python",
+    "ms-python.vscode-pylance",
+    "ms-vscode.cpptools",
+    "ms-vscode.cmake-tools",
+    "ms-vscode-remote.remote-ssh",
+    "ms-vscode.vscode-serial-monitor",
+    "redhat.vscode-yaml",
+    "editorconfig.editorconfig"
+  ]
+}
