@@ -61,8 +61,8 @@ all: main-build
 main-build: analogread.elf secondary-outputs
 
 # Tool invocations
-analogread.elf analogread.map: $(OBJS) $(USER_OBJS) C:\Users\akcaz\Desktop\analogread\STM32H7A3ZITXQ_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "analogread.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Users\akcaz\Desktop\analogread\STM32H7A3ZITXQ_FLASH.ld" --specs=nosys.specs -Wl,-Map="analogread.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+analogread.elf analogread.map: $(OBJS) $(USER_OBJS) C:\Users\akcaz\Desktop\Hyperbee\stm32\analogread\STM32H7A3ZITXQ_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "analogread.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Users\akcaz\Desktop\Hyperbee\stm32\analogread\STM32H7A3ZITXQ_FLASH.ld" --specs=nosys.specs -Wl,-Map="analogread.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 

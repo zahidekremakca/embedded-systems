@@ -21,17 +21,40 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdio.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef enum
+{
+  SENSOR_STATUS_NORMAL      = 0U, /* 3.6 - 20.5 mA normal calisma araligi */
+  SENSOR_STATUS_WIRE_BREAK  = 1U, /* < 3.6 mA kablo kopuk veya 24V kapali */
+  SENSOR_STATUS_OUT_OF_RANGE = 2U, /* > 20.5 mA menzil disi / sensor hatasi */
+  SENSOR_STATUS_ADC_ERROR   = 3U  /* ADC donusum zaman asimi / donanim hatasi */
+} SensorStatus_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ADC_FULL_SCALE_COUNTS    65535.0f
+#define ADC_VREF_VOLTS           3.30f
 
+/* PA3 (ADC1_INP15): 4-20 mA sensor + 165 Ohm sont direnc */
+#define SHUNT_RESISTOR_OHM       165.0f
+#define CURRENT_MIN_NORMAL_MA    4.0f
+#define CURRENT_SPAN_MA          16.0f
+#define CURRENT_FAULT_LOW_MA     3.6f
+#define CURRENT_FAULT_HIGH_MA    20.5f
+
+/* PA4 (ADC1_INP18): 0-3.3V akim sensoru (0V = 0A, 13 mV/A = 0.013 V/A) */
+#define PA4_SENSITIVITY_V_PER_A  0.013f
+#define PA4_ZERO_OFFSET_VOLTS    0.000f
+
+#define ADC_POLL_TIMEOUT_MS      10U
+#define SAMPLE_PERIOD_MS         50U
+#define LOG_PERIOD_MS            500U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -45,13 +68,17 @@ __IO uint32_t BspButtonState = BUTTON_RELEASED;
 ADC_HandleTypeDef hadc1;
 
 /* USER CODE BEGIN PV */
-/* USER CODE BEGIN PV */
-volatile uint32_t adc_raw = 0;
+/* PA3: 4-20 mA endustriyel sensor degiskenleri */
+volatile uint32_t adc_raw = 0U;
 volatile float voltage = 0.0f;
 volatile float current_mA = 0.0f;
-volatile uint8_t sensor_status = 0; // 0: Normal, 1: Kablo kopuk, 2: Menzil disi/Hata
-/* USER CODE END PV */
+volatile float sensor_percent = 0.0f;
+volatile uint8_t sensor_status = SENSOR_STATUS_NORMAL;
 
+/* PA4: 0-3.3V (13 mV/A) akim sensoru degiskenleri */
+volatile uint32_t pa4_adc_raw = 0U;
+volatile float pa4_voltage = 0.0f;
+volatile float pa4_current_A = 0.0f;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -60,12 +87,119 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
-
+static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out);
+static void Sensor_UpdateLeds(SensorStatus_t status);
+static void Sensor_SendSerialLog(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out)
+{
+  ADC_ChannelConfTypeDef sConfig = {0};
 
+  sConfig.Channel = channel;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_387CYCLES_5;
+  sConfig.SingleDiff = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber = ADC_OFFSET_NONE;
+  sConfig.Offset = 0;
+  sConfig.OffsetSignedSaturation = DISABLE;
+
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  if (HAL_ADC_Start(&hadc1) != HAL_OK)
+  {
+    return HAL_ERROR;
+  }
+
+  if (HAL_ADC_PollForConversion(&hadc1, ADC_POLL_TIMEOUT_MS) != HAL_OK)
+  {
+    (void)HAL_ADC_Stop(&hadc1);
+    return HAL_TIMEOUT;
+  }
+
+  *raw_out = HAL_ADC_GetValue(&hadc1);
+  return HAL_OK;
+}
+
+static void Sensor_UpdateLeds(SensorStatus_t status)
+{
+  switch (status)
+  {
+    case SENSOR_STATUS_NORMAL:
+      BSP_LED_On(LED_GREEN);
+      BSP_LED_Off(LED_YELLOW);
+      BSP_LED_Off(LED_RED);
+      break;
+
+    case SENSOR_STATUS_WIRE_BREAK:
+      BSP_LED_Off(LED_GREEN);
+      BSP_LED_Off(LED_YELLOW);
+      BSP_LED_On(LED_RED);
+      break;
+
+    case SENSOR_STATUS_OUT_OF_RANGE:
+      BSP_LED_Off(LED_GREEN);
+      BSP_LED_On(LED_YELLOW);
+      BSP_LED_Off(LED_RED);
+      break;
+
+    case SENSOR_STATUS_ADC_ERROR:
+    default:
+      BSP_LED_Off(LED_GREEN);
+      BSP_LED_On(LED_YELLOW);
+      BSP_LED_On(LED_RED);
+      break;
+  }
+}
+
+static void Sensor_SendSerialLog(void)
+{
+  char msg[160];
+  const char *status_str = "NORMAL";
+
+  if (sensor_status == SENSOR_STATUS_WIRE_BREAK)
+  {
+    status_str = "KABLO_KOPUK";
+  }
+  else if (sensor_status == SENSOR_STATUS_OUT_OF_RANGE)
+  {
+    status_str = "MENZIL_DISI";
+  }
+  else if (sensor_status == SENSOR_STATUS_ADC_ERROR)
+  {
+    status_str = "ADC_HATA";
+  }
+
+  uint32_t mv = (uint32_t)(voltage * 1000.0f + 0.5f);
+  uint32_t ua = (uint32_t)(current_mA * 1000.0f + 0.5f);
+  int32_t pct_x10 = (int32_t)(sensor_percent * 10.0f + (sensor_percent >= 0.0f ? 0.5f : -0.5f));
+  char pct_sign = (pct_x10 < 0) ? '-' : ' ';
+  uint32_t pct_abs = (uint32_t)((pct_x10 < 0) ? -pct_x10 : pct_x10);
+
+  uint32_t pa4_mv = (uint32_t)(pa4_voltage * 1000.0f + 0.5f);
+  uint32_t pa4_ca = (uint32_t)(pa4_current_A * 100.0f + 0.5f);
+
+  int len = snprintf(msg, sizeof(msg),
+                     "[PA3] RAW:%5lu V:%lu.%03luV I:%2lu.%03lumA %%%c%lu.%01lu (%s) | [PA4] RAW:%5lu V:%lu.%03luV I:%3lu.%02luA\r\n",
+                     (unsigned long)adc_raw,
+                     (unsigned long)(mv / 1000U), (unsigned long)(mv % 1000U),
+                     (unsigned long)(ua / 1000U), (unsigned long)(ua % 1000U),
+                     pct_sign, (unsigned long)(pct_abs / 10U), (unsigned long)(pct_abs % 10U),
+                     status_str,
+                     (unsigned long)pa4_adc_raw,
+                     (unsigned long)(pa4_mv / 1000U), (unsigned long)(pa4_mv % 1000U),
+                     (unsigned long)(pa4_ca / 100U), (unsigned long)(pa4_ca % 100U));
+
+  if (len > 0)
+  {
+    (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)msg, (uint16_t)len, 50U);
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -102,13 +236,10 @@ int main(void)
   MX_GPIO_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  /* USER CODE BEGIN 2 */
   if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET_LINEARITY, ADC_SINGLE_ENDED) != HAL_OK)
   {
     Error_Handler();
   }
-  /* USER CODE END 2 */
-
   /* USER CODE END 2 */
 
   /* Initialize leds */
@@ -120,71 +251,93 @@ int main(void)
   BSP_PB_Init(BUTTON_USER, BUTTON_MODE_EXTI);
 
   /* USER CODE BEGIN BSP */
+  COM_InitTypeDef com_init = {
+    .BaudRate   = 115200U,
+    .WordLength = COM_WORDLENGTH_8B,
+    .StopBits   = COM_STOPBITS_1,
+    .Parity     = COM_PARITY_NONE,
+    .HwFlowCtl  = COM_HWCONTROL_NONE
+  };
+  (void)BSP_COM_Init(COM1, &com_init);
 
-  /* -- Sample board code to switch on leds ---- */
-  BSP_LED_On(LED_GREEN);
-  BSP_LED_On(LED_YELLOW);
-  BSP_LED_On(LED_RED);
+  const char *boot_msg = "\r\n--- STM32H7A3 Analog Okuma Basladi (PA3: 4-20mA | PA4: 13mV/A Akim) ---\r\n";
+  (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)boot_msg, (uint16_t)strlen(boot_msg), 100U);
 
+  uint32_t last_log_tick = 0U;
   /* USER CODE END BSP */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-
-    /* -- Sample board code for User push-button in interrupt mode ---- */
-    if (BspButtonState == BUTTON_PRESSED)
-    {
-      /* Update button state */
-      BspButtonState = BUTTON_RELEASED;
-      /* -- Sample board code to toggle leds ---- */
-      BSP_LED_Toggle(LED_GREEN);
-      BSP_LED_Toggle(LED_YELLOW);
-      BSP_LED_Toggle(LED_RED);
-
-      /* ..... Perform your action ..... */
-    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* USER CODE BEGIN 3 */
-        HAL_ADC_Start(&hadc1);
-
-        if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK)
-        {
-          adc_raw = HAL_ADC_GetValue(&hadc1);
-          voltage = ((float)adc_raw / 65535.0f) * 3.30f;
-          current_mA = (voltage / 150.0f) * 1000.0f;
-
-          if (current_mA < 3.6f)
-          {
-            sensor_status = 1; // Kablo kopuk veya 24V kapali
-            BSP_LED_Off(LED_GREEN);
-            BSP_LED_Off(LED_YELLOW);
-            BSP_LED_On(LED_RED);
-          }
-          else if (current_mA > 20.5f)
-          {
-            sensor_status = 2; // Menzil disi / sensor arizasi
-            BSP_LED_Off(LED_GREEN);
-            BSP_LED_On(LED_YELLOW);
-            BSP_LED_Off(LED_RED);
-          }
-          else
-          {
-            sensor_status = 0; // Normal 4-20 mA araligi
-            BSP_LED_On(LED_GREEN);
-            BSP_LED_Off(LED_YELLOW);
-            BSP_LED_Off(LED_RED);
-          }
-        }
-
-        HAL_Delay(50);
+    if (BspButtonState == BUTTON_PRESSED)
+    {
+      BspButtonState = BUTTON_RELEASED;
+      (void)HAL_ADC_Stop(&hadc1);
+      if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET_LINEARITY, ADC_SINGLE_ENDED) == HAL_OK)
+      {
+        const char *cal_msg = "[BILGI] ADC yeniden kalibre edildi.\r\n";
+        (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)cal_msg, (uint16_t)strlen(cal_msg), 50U);
       }
-      /* USER CODE END 3 */
+    }
+
+    /* 1) PA3 (ADC1_INP15) - 4-20 mA sensor okuma */
+    uint32_t raw_pa3 = 0U;
+    if (ADC1_ReadChannel(ADC_CHANNEL_15, &raw_pa3) == HAL_OK)
+    {
+      adc_raw = raw_pa3;
+      voltage = ((float)adc_raw / ADC_FULL_SCALE_COUNTS) * ADC_VREF_VOLTS;
+      current_mA = (voltage / SHUNT_RESISTOR_OHM) * 1000.0f;
+      sensor_percent = ((current_mA - CURRENT_MIN_NORMAL_MA) / CURRENT_SPAN_MA) * 100.0f;
+
+      if (current_mA < CURRENT_FAULT_LOW_MA)
+      {
+        sensor_status = SENSOR_STATUS_WIRE_BREAK;
+      }
+      else if (current_mA > CURRENT_FAULT_HIGH_MA)
+      {
+        sensor_status = SENSOR_STATUS_OUT_OF_RANGE;
+      }
+      else
+      {
+        sensor_status = SENSOR_STATUS_NORMAL;
+      }
+    }
+    else
+    {
+      sensor_status = SENSOR_STATUS_ADC_ERROR;
+    }
+
+    /* 2) PA4 (ADC1_INP18) - 0-3.3V (13 mV/A) akim sensoru okuma */
+    uint32_t raw_pa4 = 0U;
+    if (ADC1_ReadChannel(ADC_CHANNEL_18, &raw_pa4) == HAL_OK)
+    {
+      pa4_adc_raw = raw_pa4;
+      pa4_voltage = ((float)pa4_adc_raw / ADC_FULL_SCALE_COUNTS) * ADC_VREF_VOLTS;
+      float net_voltage = pa4_voltage - PA4_ZERO_OFFSET_VOLTS;
+      if (net_voltage < 0.0f)
+      {
+        net_voltage = 0.0f;
+      }
+      pa4_current_A = net_voltage / PA4_SENSITIVITY_V_PER_A;
+    }
+
+    Sensor_UpdateLeds((SensorStatus_t)sensor_status);
+
+    uint32_t now = HAL_GetTick();
+    if ((now - last_log_tick) >= LOG_PERIOD_MS)
+    {
+      last_log_tick = now;
+      Sensor_SendSerialLog();
+    }
+
+    HAL_Delay(SAMPLE_PERIOD_MS);
   }
   /* USER CODE END 3 */
+}
 
 
 /**
@@ -316,7 +469,17 @@ static void MX_ADC1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN ADC1_Init 2 */
-
+  /* PA4 (ADC1_INP18) kanalini da on-secime (PCSEL) ve ornekleme suresine dahil et */
+  sConfig.Channel = ADC_CHANNEL_18;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfig.Channel = ADC_CHANNEL_15;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
   /* USER CODE END ADC1_Init 2 */
 
 }
