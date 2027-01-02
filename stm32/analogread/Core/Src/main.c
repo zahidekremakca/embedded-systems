@@ -34,6 +34,17 @@ typedef enum
   SENSOR_STATUS_OUT_OF_RANGE = 2U, /* > 20.5 mA menzil disi / sensor hatasi */
   SENSOR_STATUS_ADC_ERROR   = 3U  /* ADC donusum zaman asimi / donanim hatasi */
 } SensorStatus_t;
+
+/* Kayan ortalama (Moving Average) filtresi icin dairesel tampon yapisi */
+#define PA3_FILTER_SIZE          16U
+
+typedef struct
+{
+  uint32_t buffer[PA3_FILTER_SIZE]; /* Son N ham ADC ornegini tutan dairesel dizi */
+  uint32_t sum;                     /* Dizideki gecerli orneklerin anlik toplami */
+  uint8_t  index;                   /* Bir sonraki ornegin yazilacagi konum */
+  uint8_t  count;                   /* Ilk dolumda (0..N) kac ornek biriktigi */
+} MovingAvgFilter_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -58,7 +69,7 @@ typedef enum
 #define PA4_ZERO_OFFSET_VOLTS    0.000f
 
 #define ADC_POLL_TIMEOUT_MS      10U
-#define SAMPLE_PERIOD_MS         50U
+#define SAMPLE_PERIOD_MS         25U  /* 25 ms = 1.25 x 50Hz periyodu (4 ornekte 50/100Hz bastirma) */
 #define LOG_PERIOD_MS            500U
 /* USER CODE END PD */
 
@@ -74,12 +85,15 @@ ADC_HandleTypeDef hadc1;
 
 /* USER CODE BEGIN PV */
 /* PA3: 4-20 mA endustriyel sensor degiskenleri */
-volatile uint32_t adc_raw = 0U;
+volatile uint32_t adc_raw = 0U;          /* Anlik (filtresiz) ham ADC degeri */
+volatile uint32_t adc_raw_filtered = 0U; /* 16 orneklik kayan ortalama sonucu */
 volatile float voltage = 0.0f;
 volatile float current_mA = 0.0f;
 volatile float sensor_percent = 0.0f;
 volatile float distance_mm = 0.0f;
 volatile uint8_t sensor_status = SENSOR_STATUS_NORMAL;
+
+static MovingAvgFilter_t pa3_filter = {0};
 
 /* PA4: 0-3.3V (13 mV/A) akim sensoru degiskenleri */
 volatile uint32_t pa4_adc_raw = 0U;
@@ -94,6 +108,8 @@ static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out);
+static void MovingAvg_Reset(MovingAvgFilter_t *filter);
+static uint32_t MovingAvg_Update(MovingAvgFilter_t *filter, uint32_t sample);
 static float Sensor_CurrentToDistanceMm(float curr_mA);
 static void Sensor_UpdateLeds(SensorStatus_t status);
 static void Sensor_SendSerialLog(void);
@@ -131,6 +147,34 @@ static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out)
 
   *raw_out = HAL_ADC_GetValue(&hadc1);
   return HAL_OK;
+}
+
+static void MovingAvg_Reset(MovingAvgFilter_t *filter)
+{
+  memset(filter, 0, sizeof(*filter));
+}
+
+static uint32_t MovingAvg_Update(MovingAvgFilter_t *filter, uint32_t sample)
+{
+  if (filter->count < PA3_FILTER_SIZE)
+  {
+    /* Tampon henuz dolmadi: sadece ekle, ilk ornekte bile gercek degere yakin basla */
+    filter->buffer[filter->index] = sample;
+    filter->sum += sample;
+    filter->count++;
+  }
+  else
+  {
+    /* Tampon dolu: en eski ornegi toplamdan cikar, yenisini yerine yaz (O(1) islem) */
+    filter->sum -= filter->buffer[filter->index];
+    filter->buffer[filter->index] = sample;
+    filter->sum += sample;
+  }
+
+  filter->index = (uint8_t)((filter->index + 1U) % PA3_FILTER_SIZE);
+
+  /* Tam sayi bolmede yarim LSB yuvarlama (+count/2) ile ortalama dondur */
+  return (filter->sum + (filter->count / 2U)) / filter->count;
 }
 
 static float Sensor_CurrentToDistanceMm(float curr_mA)
@@ -208,8 +252,9 @@ static void Sensor_SendSerialLog(void)
   uint32_t pa4_ca = (uint32_t)(pa4_current_A * 100.0f + 0.5f);
 
   int len = snprintf(msg, sizeof(msg),
-                     "[PA3] RAW:%5lu V:%lu.%03luV I:%2lu.%03lumA D:%3lu.%02lumm %%%c%lu.%01lu (%s) | [PA4] RAW:%5lu V:%lu.%03luV I:%3lu.%02luA\r\n",
+                     "[PA3] RAW:%5lu FLT:%5lu V:%lu.%03luV I:%2lu.%03lumA D:%3lu.%02lumm %%%c%lu.%01lu (%s) | [PA4] RAW:%5lu V:%lu.%03luV I:%3lu.%02luA\r\n",
                      (unsigned long)adc_raw,
+                     (unsigned long)adc_raw_filtered,
                      (unsigned long)(mv / 1000U), (unsigned long)(mv % 1000U),
                      (unsigned long)(ua / 1000U), (unsigned long)(ua % 1000U),
                      (unsigned long)(dist_x100 / 100U), (unsigned long)(dist_x100 % 100U),
@@ -304,17 +349,19 @@ int main(void)
       (void)HAL_ADC_Stop(&hadc1);
       if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET_LINEARITY, ADC_SINGLE_ENDED) == HAL_OK)
       {
-        const char *cal_msg = "[BILGI] ADC yeniden kalibre edildi.\r\n";
+        MovingAvg_Reset(&pa3_filter);
+        const char *cal_msg = "[BILGI] ADC yeniden kalibre edildi, filtre sifirlandi.\r\n";
         (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)cal_msg, (uint16_t)strlen(cal_msg), 50U);
       }
     }
 
-    /* 1) PA3 (ADC1_INP15) - 4-20 mA sensor okuma */
+    /* 1) PA3 (ADC1_INP15) - 4-20 mA sensor okuma + kayan ortalama filtresi */
     uint32_t raw_pa3 = 0U;
     if (ADC1_ReadChannel(ADC_CHANNEL_15, &raw_pa3) == HAL_OK)
     {
       adc_raw = raw_pa3;
-      voltage = ((float)adc_raw / ADC_FULL_SCALE_COUNTS) * ADC_VREF_VOLTS;
+      adc_raw_filtered = MovingAvg_Update(&pa3_filter, raw_pa3);
+      voltage = ((float)adc_raw_filtered / ADC_FULL_SCALE_COUNTS) * ADC_VREF_VOLTS;
       current_mA = ((voltage / SHUNT_RESISTOR_OHM) * 1000.0f) + CURRENT_CAL_OFFSET_MA;
       if (current_mA < 0.0f)
       {
