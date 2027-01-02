@@ -39,14 +39,19 @@ typedef enum
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define ADC_FULL_SCALE_COUNTS    65535.0f
-#define ADC_VREF_VOLTS           3.30f
+#define ADC_VREF_VOLTS           3.292f  /* 2-nokta kalibrasyon (78.60 mm & 135.48 mm) */
 
-/* PA3 (ADC1_INP15): 4-20 mA sensor + 165 Ohm sont direnc */
-#define SHUNT_RESISTOR_OHM       165.0f
+/* PA3 (ADC1_INP15): 4-20 mA sensor + 108 Ohm sont direnc (4mA=0.432V, 20mA=2.160V) */
+#define SHUNT_RESISTOR_OHM       108.0f
+#define CURRENT_CAL_OFFSET_MA    (-0.026f) /* 2-nokta sifir ofset duzeltmesi */
 #define CURRENT_MIN_NORMAL_MA    4.0f
 #define CURRENT_SPAN_MA          16.0f
 #define CURRENT_FAULT_LOW_MA     3.6f
 #define CURRENT_FAULT_HIGH_MA    20.5f
+
+/* Mesafe olcekleme: 4 mA -> 50 mm, 20 mA -> 150 mm (ters yonlu ise iki degeri yer degistirin) */
+#define SENSOR_DIST_AT_4MA_MM    50.0f
+#define SENSOR_DIST_AT_20MA_MM   150.0f
 
 /* PA4 (ADC1_INP18): 0-3.3V akim sensoru (0V = 0A, 13 mV/A = 0.013 V/A) */
 #define PA4_SENSITIVITY_V_PER_A  0.013f
@@ -73,6 +78,7 @@ volatile uint32_t adc_raw = 0U;
 volatile float voltage = 0.0f;
 volatile float current_mA = 0.0f;
 volatile float sensor_percent = 0.0f;
+volatile float distance_mm = 0.0f;
 volatile uint8_t sensor_status = SENSOR_STATUS_NORMAL;
 
 /* PA4: 0-3.3V (13 mV/A) akim sensoru degiskenleri */
@@ -88,6 +94,7 @@ static void MX_GPIO_Init(void);
 static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
 static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out);
+static float Sensor_CurrentToDistanceMm(float curr_mA);
 static void Sensor_UpdateLeds(SensorStatus_t status);
 static void Sensor_SendSerialLog(void);
 /* USER CODE END PFP */
@@ -126,6 +133,21 @@ static HAL_StatusTypeDef ADC1_ReadChannel(uint32_t channel, uint32_t *raw_out)
   return HAL_OK;
 }
 
+static float Sensor_CurrentToDistanceMm(float curr_mA)
+{
+  float ratio = (curr_mA - CURRENT_MIN_NORMAL_MA) / CURRENT_SPAN_MA;
+  if (ratio < 0.0f)
+  {
+    ratio = 0.0f;
+  }
+  else if (ratio > 1.0f)
+  {
+    ratio = 1.0f;
+  }
+
+  return SENSOR_DIST_AT_4MA_MM + ratio * (SENSOR_DIST_AT_20MA_MM - SENSOR_DIST_AT_4MA_MM);
+}
+
 static void Sensor_UpdateLeds(SensorStatus_t status)
 {
   switch (status)
@@ -159,7 +181,7 @@ static void Sensor_UpdateLeds(SensorStatus_t status)
 
 static void Sensor_SendSerialLog(void)
 {
-  char msg[160];
+  char msg[192];
   const char *status_str = "NORMAL";
 
   if (sensor_status == SENSOR_STATUS_WIRE_BREAK)
@@ -177,6 +199,7 @@ static void Sensor_SendSerialLog(void)
 
   uint32_t mv = (uint32_t)(voltage * 1000.0f + 0.5f);
   uint32_t ua = (uint32_t)(current_mA * 1000.0f + 0.5f);
+  uint32_t dist_x100 = (uint32_t)(distance_mm * 100.0f + 0.5f);
   int32_t pct_x10 = (int32_t)(sensor_percent * 10.0f + (sensor_percent >= 0.0f ? 0.5f : -0.5f));
   char pct_sign = (pct_x10 < 0) ? '-' : ' ';
   uint32_t pct_abs = (uint32_t)((pct_x10 < 0) ? -pct_x10 : pct_x10);
@@ -185,10 +208,11 @@ static void Sensor_SendSerialLog(void)
   uint32_t pa4_ca = (uint32_t)(pa4_current_A * 100.0f + 0.5f);
 
   int len = snprintf(msg, sizeof(msg),
-                     "[PA3] RAW:%5lu V:%lu.%03luV I:%2lu.%03lumA %%%c%lu.%01lu (%s) | [PA4] RAW:%5lu V:%lu.%03luV I:%3lu.%02luA\r\n",
+                     "[PA3] RAW:%5lu V:%lu.%03luV I:%2lu.%03lumA D:%3lu.%02lumm %%%c%lu.%01lu (%s) | [PA4] RAW:%5lu V:%lu.%03luV I:%3lu.%02luA\r\n",
                      (unsigned long)adc_raw,
                      (unsigned long)(mv / 1000U), (unsigned long)(mv % 1000U),
                      (unsigned long)(ua / 1000U), (unsigned long)(ua % 1000U),
+                     (unsigned long)(dist_x100 / 100U), (unsigned long)(dist_x100 % 100U),
                      pct_sign, (unsigned long)(pct_abs / 10U), (unsigned long)(pct_abs % 10U),
                      status_str,
                      (unsigned long)pa4_adc_raw,
@@ -197,7 +221,8 @@ static void Sensor_SendSerialLog(void)
 
   if (len > 0)
   {
-    (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)msg, (uint16_t)len, 50U);
+    uint16_t tx_len = (len < (int)sizeof(msg)) ? (uint16_t)len : (uint16_t)(sizeof(msg) - 1U);
+    (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)msg, tx_len, 50U);
   }
 }
 /* USER CODE END 0 */
@@ -260,7 +285,7 @@ int main(void)
   };
   (void)BSP_COM_Init(COM1, &com_init);
 
-  const char *boot_msg = "\r\n--- STM32H7A3 Analog Okuma Basladi (PA3: 4-20mA | PA4: 13mV/A Akim) ---\r\n";
+  const char *boot_msg = "\r\n--- STM32H7A3 Analog Okuma Basladi (PA3: 4-20mA / 108 Ohm / 50-150mm | PA4: 13mV/A Akim) ---\r\n";
   (void)HAL_UART_Transmit(&hcom_uart[COM1], (uint8_t *)boot_msg, (uint16_t)strlen(boot_msg), 100U);
 
   uint32_t last_log_tick = 0U;
@@ -290,8 +315,13 @@ int main(void)
     {
       adc_raw = raw_pa3;
       voltage = ((float)adc_raw / ADC_FULL_SCALE_COUNTS) * ADC_VREF_VOLTS;
-      current_mA = (voltage / SHUNT_RESISTOR_OHM) * 1000.0f;
+      current_mA = ((voltage / SHUNT_RESISTOR_OHM) * 1000.0f) + CURRENT_CAL_OFFSET_MA;
+      if (current_mA < 0.0f)
+      {
+        current_mA = 0.0f;
+      }
       sensor_percent = ((current_mA - CURRENT_MIN_NORMAL_MA) / CURRENT_SPAN_MA) * 100.0f;
+      distance_mm = Sensor_CurrentToDistanceMm(current_mA);
 
       if (current_mA < CURRENT_FAULT_LOW_MA)
       {
